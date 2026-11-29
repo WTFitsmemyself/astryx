@@ -6,9 +6,10 @@
  *   and edge autoscroll (`@astryxdesign/core/internal/reorder-mode`), and the
  *   column reorder it moves the columns through (columnReorder.ts)
  * @output `createColumnDrag`: a column's drag along the inline axis. A mouse
- *   drags at once and a finger after a hold. A line marks the drop place
- *   nearest the dragged column, the scroll area scrolls near its inline
- *   edges, and the drop reports the move once, at the release
+ *   drags at once and a finger after a hold. The column dims and its preview
+ *   follows the pointer (columnReorderPreview.ts). A line marks the drop
+ *   place nearest the dragged column, the scroll area scrolls near its
+ *   inline edges, and the drop reports the move once, at the release
  * @position Internal to columnReorder.ts. It reads the header cells' boxes
  *   and the scroll offset as a drag begins, the boxes again only once column
  *   windowing mounts other cells, and the offset again only after a scroll
@@ -27,6 +28,7 @@ import {
   watchReorderScroll,
 } from '@astryxdesign/core/internal/reorder-mode';
 import {isRtlElement as isRtl} from '@astryxdesign/core/internal/touch';
+import {createColumnPreview, type ColumnPreview} from './columnReorderPreview';
 
 /** What a column drag reads from, and reports through, its reorder. */
 export interface ColumnDragHost {
@@ -92,6 +94,7 @@ interface PinnedCell {
 interface Drag {
   readonly key: string;
   readonly area: HTMLElement;
+  readonly table: HTMLTableElement;
   /** The drop places: the header cells mounted when they were read. */
   slots: ReadonlyArray<Slot>;
   /**
@@ -120,6 +123,7 @@ interface Drag {
   /** The key of the column whose place the drop takes. */
   target: string;
   readonly autoscroll: EdgeAutoscroll;
+  readonly preview: ColumnPreview | null;
 }
 
 export function createColumnDrag(host: ColumnDragHost): ColumnDrag {
@@ -127,9 +131,9 @@ export function createColumnDrag(host: ColumnDragHost): ColumnDrag {
   // The handle whose press became a drag, until its click or next press.
   let draggedHandle: HTMLElement | null = null;
 
-  /** The keys of the mounted header cells: a DOM read, with no layout. */
-  const mountedIn = (area: HTMLElement) =>
-    Array.from(area.querySelectorAll('thead th'), header =>
+  /** The keys of the table's mounted header cells: a DOM read, no layout. */
+  const mountedIn = (table: HTMLTableElement) =>
+    Array.from(table.tHead?.rows[0]?.cells ?? [], header =>
       header.getAttribute('data-column-key'),
     ).join('\n');
 
@@ -205,7 +209,7 @@ export function createColumnDrag(host: ColumnDragHost): ColumnDrag {
       current.scroll = current.area.scrollLeft;
     }
     current.watch.noteWrite();
-    const mounted = mountedIn(current.area);
+    const mounted = mountedIn(current.table);
     if (mounted !== current.mounted) {
       current.mounted = mounted;
       current.slots = measure(current.area, current.scroll);
@@ -214,8 +218,10 @@ export function createColumnDrag(host: ColumnDragHost): ColumnDrag {
     const order = host.keys();
     const {start, end} = host.rangeFrom(order.indexOf(current.key));
     const {scroll} = current;
+    const travel = travelOf(current, scroll);
+    current.preview?.move(travel);
     const center = (current.source.left + current.source.right) / 2;
-    const at = center + travelOf(current, scroll);
+    const at = center + travel;
     const places = current.slots.filter(slot => {
       const index = order.indexOf(slot.key);
       return index >= start && index <= end;
@@ -317,22 +323,30 @@ export function createColumnDrag(host: ColumnDragHost): ColumnDrag {
     const scrollMax = area.scrollWidth - area.clientWidth;
     const isRtlHeader = isRtl(header);
     const offset = scroll - areaBox.left - area.clientLeft;
+    const slots = measure(area, scroll);
+    const pinned = measurePinned(area);
+    const mounted = mountedIn(table);
+    const lineTop =
+      tableBox.top - areaBox.top + area.scrollTop - area.clientTop;
+    // Read before the preview writes the page.
+    const preview =
+      header instanceof HTMLTableCellElement
+        ? createColumnPreview(header, area)
+        : null;
     const current: Drag = {
       key,
       area,
-      slots: measure(area, scroll),
-      pinned: measurePinned(area),
-      mounted: mountedIn(area),
+      table,
+      slots,
+      pinned,
+      mounted,
       source: {
         left: sourceBox.left + offset,
         right: sourceBox.right + offset,
       },
       sourceBox: {left: sourceBox.left, right: sourceBox.right},
       areaBox: {left: areaBox.left, right: areaBox.right},
-      line: {
-        top: tableBox.top - areaBox.top + area.scrollTop - area.clientTop,
-        height: tableBox.height,
-      },
+      line: {top: lineTop, height: tableBox.height},
       isRtl: isRtlHeader,
       scrollAtBegin: scroll,
       scroll,
@@ -374,6 +388,7 @@ export function createColumnDrag(host: ColumnDragHost): ColumnDrag {
           return next - before;
         },
       }),
+      preview,
     };
     drag = current;
     draggedHandle = handle;
@@ -400,6 +415,7 @@ export function createColumnDrag(host: ColumnDragHost): ColumnDrag {
     drag = null;
     current.autoscroll.stop();
     current.watch.stop();
+    current.preview?.remove();
     host.hideLine();
     const order = host.keys();
     const from = order.indexOf(current.key);
@@ -501,6 +517,7 @@ export function createColumnDrag(host: ColumnDragHost): ColumnDrag {
     dispose: () => {
       drag?.autoscroll.stop();
       drag?.watch.stop();
+      drag?.preview?.remove();
       drag = null;
     },
   };
