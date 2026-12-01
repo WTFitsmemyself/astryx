@@ -49,6 +49,12 @@
 // Non-modal sheets (`hasScrim={false}`) are manual popovers. They never
 // stack, but they replace each other. Each open modal sheet is an outlet for
 // toasts (Layer/modalOutlet.ts), in stack order.
+//
+// A close the sheet asks for (a swipe, Escape, a scrim press, a platform
+// close request) goes to the owner through `onOpenChange`. An owner that
+// refuses it and keeps it pending while it asks (`isClosePending`), as a
+// discard confirmation does, makes the sheet wait at its peek, holding its
+// own input, until the flag turns false (BottomSheetPanel's wait).
 
 import {
   use,
@@ -93,7 +99,9 @@ import {
   BottomSheetPanel,
   type BottomSheetPanelMotion,
   type BottomSheetPanelState,
+  type BottomSheetPanelWait,
   type ScrimFade,
+  type SheetRelease,
 } from './BottomSheetPanel';
 import {BottomSheetEdgeTint} from './BottomSheetEdgeTint';
 import {
@@ -139,6 +147,7 @@ import {BottomSheetEscapeContext} from './bottomSheetEscape';
 import {layerClickBoundary} from '../Layer/layerClickBoundary';
 import {reducedMotionTransform} from '../motion/reducedMotion.stylex';
 import {useBackdropPress} from '../Layer/useBackdropPress';
+import {isLayerRoot} from '../privateAttributes/layerRoot.stylex';
 
 const styles = stylex.create({
   dialog: {
@@ -327,6 +336,86 @@ function writeScrimFade(
   dialog.style.setProperty('--_sheet-scrim-easing', fade.easing);
 }
 
+/** The input a waiting sheet takes no part in: pulls, presses and taps. */
+const HELD_SHEET_EVENTS = [
+  'pointerdown',
+  'pointerup',
+  'mousedown',
+  'mouseup',
+  'click',
+  'dblclick',
+  'contextmenu',
+  'touchstart',
+  'touchend',
+] as const;
+
+/**
+ * Whether `target` is in another layer the sheet hosts, such as a
+ * confirmation rendered in its content: a dialog, a popover or a Core layer
+ * root between the target and the sheet's dialog. That layer keeps its input.
+ */
+function isInHostedLayer(target: EventTarget | null, dialog: Element): boolean {
+  for (
+    let element = target instanceof Element ? target : null;
+    element != null && element !== dialog;
+    element = element.parentElement
+  ) {
+    if (
+      element.localName === 'dialog' ||
+      element.hasAttribute('popover') ||
+      isLayerRoot(element)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Holds the sheet's own input while it waits at its peek: its pulls, presses
+ * and taps reach nothing, and focus does not move into it. A modal dialog
+ * blocks the sheet anyway; this also covers one that does not, such as a
+ * non-modal confirmation. Layers the sheet hosts keep their input, so the
+ * sheet sets no `inert` of its own. Focus already in the sheet stays where it
+ * is. Returns a function that releases the hold.
+ */
+function holdSheetInput(dialog: HTMLDialogElement): () => void {
+  const swallow = (event: Event) => {
+    if (isInHostedLayer(event.target, dialog)) {
+      return;
+    }
+    if (event.cancelable) {
+      event.preventDefault();
+    }
+    event.stopPropagation();
+  };
+  const refuseFocus = (event: FocusEvent) => {
+    const {target, relatedTarget} = event;
+    if (!(target instanceof HTMLElement) || isInHostedLayer(target, dialog)) {
+      return;
+    }
+    target.blur();
+    if (
+      relatedTarget instanceof HTMLElement &&
+      relatedTarget.isConnected &&
+      (!dialog.contains(relatedTarget) ||
+        isInHostedLayer(relatedTarget, dialog))
+    ) {
+      relatedTarget.focus({preventScroll: true});
+    }
+  };
+  for (const type of HELD_SHEET_EVENTS) {
+    dialog.addEventListener(type, swallow, {capture: true, passive: false});
+  }
+  dialog.addEventListener('focusin', refuseFocus, true);
+  return () => {
+    for (const type of HELD_SHEET_EVENTS) {
+      dialog.removeEventListener(type, swallow, {capture: true});
+    }
+    dialog.removeEventListener('focusin', refuseFocus, true);
+  };
+}
+
 interface BottomSheetSharedProps extends BaseProps<HTMLDivElement> {
   /** Ref forwarded to the visual sheet panel <div>. */
   ref?: React.Ref<HTMLDivElement>;
@@ -385,6 +474,19 @@ interface StandaloneBottomSheetProps extends BottomSheetSharedProps {
    * it, else the revealed sheet's panel), because the page is still inert.
    */
   finalFocusRef?: RefObject<HTMLElement | null>;
+  /**
+   * Whether a close the owner refused is still pending, while the owner asks
+   * about it, as a discard confirmation does. While the sheet is open and this
+   * is true, the sheet waits low at its peek: its shortest snap point when that
+   * shows a quarter of the sheet or less, else a quarter of its fully open
+   * height in view, with the grab handle above the screen's edge. It takes no
+   * pull, press or focus meanwhile. When this turns false with the sheet still
+   * open, the sheet returns to where it was; when the sheet closes, it leaves
+   * from the peek. Set it in the update that refuses a swipe's close and the
+   * move continues the swipe.
+   * @default false
+   */
+  isClosePending?: boolean;
   sheetId?: never;
 }
 
@@ -398,6 +500,7 @@ interface SwitcherBottomSheetProps extends BottomSheetSharedProps {
   isOpen?: never;
   onOpenChange?: never;
   hasScrim?: never;
+  isClosePending?: never;
 }
 
 export type BottomSheetProps =
@@ -437,6 +540,7 @@ function StandaloneBottomSheet({
   snapPoints,
   hasScrim = true,
   finalFocusRef,
+  isClosePending = false,
   purpose = 'info',
   xstyle,
   ...props
@@ -553,6 +657,63 @@ function StandaloneBottomSheet({
       onOpenChange(false);
     }
   }, [onOpenChange, purpose]);
+  // The owner can refuse a close the sheet asks for and keep it pending
+  // (`isClosePending`) while it asks, as a discard confirmation does. The
+  // sheet then waits at its peek. When a swipe asked, and the owner sets the
+  // flag in the update that answers it, the move continues the swipe's
+  // release. The count makes that update commit, also when the owner answers
+  // with no update of its own, so the release never outlives it.
+  const swipeReleaseRef = useRef<SheetRelease | null>(null);
+  const [swipeRequestCount, setSwipeRequestCount] = useState(0);
+  const dismissOnSwipe = useCallback(
+    (release: SheetRelease) => {
+      if (purpose !== 'info') {
+        return;
+      }
+      swipeReleaseRef.current = release;
+      setSwipeRequestCount(count => count + 1);
+      onOpenChange(false);
+    },
+    [onOpenChange, purpose],
+  );
+  const isWaiting = isOpen && isClosePending;
+  const panelWaitRef = useRef<BottomSheetPanelWait | null>(null);
+  // Where the panel's wait is: none, at the peek, or leaving from it with a
+  // close. The panel ends the wait itself once the sheet is hidden.
+  const waitPhaseRef = useRef<'none' | 'waiting' | 'leaving'>('none');
+  // Syncs the panel's wait, the shared animator's offset, with
+  // `isClosePending`: the sheet moves to its peek when the flag turns true,
+  // and back to its detent when the flag turns false while the sheet stays
+  // open or when the sheet opens again on its way out from the peek. A sheet
+  // that closes while it waits leaves from the peek.
+  useLayoutEffect(() => {
+    const release = swipeReleaseRef.current;
+    swipeReleaseRef.current = null;
+    const phase = waitPhaseRef.current;
+    if (!shouldPresent) {
+      waitPhaseRef.current = 'none';
+    } else if (isWaiting) {
+      if (phase !== 'waiting') {
+        waitPhaseRef.current = 'waiting';
+        panelWaitRef.current?.start(release);
+      }
+    } else if (isOpen) {
+      if (phase !== 'none') {
+        waitPhaseRef.current = 'none';
+        panelWaitRef.current?.end();
+      }
+    } else if (phase === 'waiting') {
+      waitPhaseRef.current = 'leaving';
+    }
+  }, [isOpen, isWaiting, shouldPresent, swipeRequestCount]);
+  // Syncs the sheet's own input with the wait (see holdSheetInput).
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current;
+    if (!isWaiting || dialog == null) {
+      return;
+    }
+    return holdSheetInput(dialog);
+  }, [isWaiting]);
   const handlePanelElementChange = useCallback(
     (element: HTMLDivElement | null) => {
       panelRef.current = element;
@@ -881,7 +1042,7 @@ function StandaloneBottomSheet({
   }, [dismissOnLightInteraction]);
   const backdropPress = useBackdropPress(
     handleBackdropPress,
-    hasScrim && isOpen && purpose === 'info',
+    hasScrim && isOpen && purpose === 'info' && !isWaiting,
   );
 
   const isExiting = !isOpen && isPresented;
@@ -963,7 +1124,8 @@ function StandaloneBottomSheet({
         isSwipeDismissAllowed={purpose === 'info'}
         isPageScrollLocked={shouldPresent && hasScrim}
         xstyle={xstyle}
-        onDismiss={dismissOnLightInteraction}
+        onDismiss={dismissOnSwipe}
+        waitRef={panelWaitRef}
         onScrimOpacity={handleScrimOpacity}
         onScrimFade={handleScrimFade}
         onElementChange={handlePanelElementChange}
